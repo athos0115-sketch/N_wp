@@ -322,9 +322,15 @@
     els.valRemainingLeave.textContent = remNum !== null ? `${remNum.toFixed(1)} 일` : String(dash.remainingLeave || '-');
     els.valUsedLeave.textContent = String(dash.usedLeaveSummary || '-');
 
-    const pendingStr = String(dash.pendingHalfLeave || '없음');
+    const halfLeaveRows = Array.isArray(payload.halfLeaveLog) ? payload.halfLeaveLog : [];
+    const pairingMonthsRaw = payload.settings && Number(payload.settings.halfLeavePairingMonths);
+    const pairingMonths = (Number.isFinite(pairingMonthsRaw) && pairingMonthsRaw >= 1 && pairingMonthsRaw <= 24)
+      ? Math.round(pairingMonthsRaw)
+      : 2;
+
+    const pendingStr = sanitizePendingHalfLeave(dash.pendingHalfLeave, halfLeaveRows, pairingMonths);
     els.valPendingDeadline.textContent = pendingStr;
-    els.valPendingDeadline.classList.toggle('is-warn', pendingStr.includes('D-'));
+    els.valPendingDeadline.classList.toggle('is-warn', pendingStr.includes('D-') || pendingStr === '기한 확인 필요');
 
     const monthSummary = String(dash.targetMonthSummary || '-');
     const ymMatch = monthSummary.match(/^(\d{4}-\d{2})\s*\(([^)]+)\)/);
@@ -373,7 +379,10 @@
     els.bannerEmberDot.setAttribute('data-thermal', isAlert ? 'peak' : thermal);
     els.bannerEmberDot.setAttribute('data-live', 'true');
 
-    els.aiContextText.textContent = dash.aiContextBlock || '-';
+    const rawAiText = String(dash.aiContextBlock || '-');
+    els.aiContextText.textContent = rawAiText.includes('NaN')
+      ? rawAiText.replace(/NaN-NaN-NaN\s*\(D-NaN\)|NaN-NaN-NaN|D-NaN/g, pendingStr)
+      : rawAiText;
 
     cachedArchiveRows = archiveRows;
     cachedYearlySummary = normalizeYearlySummary(payload.yearlySummary, archiveRows);
@@ -385,7 +394,7 @@
     renderChartYearTrack();
     renderChart();
     renderArchiveTable(archiveRows);
-    renderHalfLeaveTable(Array.isArray(payload.halfLeaveLog) ? payload.halfLeaveLog : []);
+    renderHalfLeaveTable(halfLeaveRows, pairingMonths);
     renderYearlyView(cachedYearlySummary);
   }
 
@@ -775,7 +784,113 @@
     });
   }
 
-  function renderHalfLeaveTable(rows) {
+  function parseStrictDate(raw) {
+    if (raw instanceof Date) {
+      return !Number.isNaN(raw.getTime())
+        ? new Date(raw.getFullYear(), raw.getMonth(), raw.getDate())
+        : null;
+    }
+    const text = String(raw || '').trim();
+    if (!text || text.includes('NaN') || text.includes('Invalid')) {
+      return null;
+    }
+    const m = text.match(/^(\d{4})\s*[-./年]\s*(\d{1,2})\s*[-./月]\s*(\d{1,2})\s*日?$/);
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (y < 2020 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+    const dateObj = new Date(y, mo - 1, d);
+    if (
+      Number.isNaN(dateObj.getTime()) ||
+      dateObj.getFullYear() !== y ||
+      dateObj.getMonth() !== mo - 1 ||
+      dateObj.getDate() !== d
+    ) {
+      return null;
+    }
+    return dateObj;
+  }
+
+  function formatIsoDate(dateObj) {
+    if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) return '';
+    return `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}-${String(dateObj.getDate()).padStart(2, '0')}`;
+  }
+
+  function addMonthsSafe(dateObj, months) {
+    if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) return null;
+    const safeMonths = (Number.isFinite(months) && months >= 1 && months <= 24) ? Math.round(months) : 2;
+    const y = dateObj.getFullYear();
+    const m = dateObj.getMonth() + safeMonths;
+    const d = dateObj.getDate();
+    const targetLastDay = new Date(y, m + 1, 0).getDate();
+    const result = new Date(y, m, Math.min(d, targetLastDay));
+    return !Number.isNaN(result.getTime()) ? result : null;
+  }
+
+  function computeDaysLeftSafe(expiryDate) {
+    if (!(expiryDate instanceof Date) || Number.isNaN(expiryDate.getTime())) return null;
+    const now = new Date();
+    const todayClean = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const diff = Math.ceil((expiryDate.getTime() - todayClean.getTime()) / (24 * 60 * 60 * 1000));
+    return Number.isFinite(diff) ? diff : null;
+  }
+
+  function sanitizePendingHalfLeave(rawPending, halfLeaveRows, pairingMonths) {
+    const rawText = String(rawPending || '').trim();
+    if (!rawText && (!halfLeaveRows || halfLeaveRows.length === 0)) {
+      return '없음';
+    }
+    if ((rawText === '없음' || rawText === '-') && !halfLeaveRows.some((r) => {
+      const st = String(pickField(r, ['FIFO 상태', 'FIFO Status'], ''));
+      return st === '매칭 대기' || st === 'PENDING';
+    })) {
+      return rawText;
+    }
+
+    // 정상 형식("YYYY-MM-DD (D-N)")이면 Date 객체 유효성 검증 후 그대로 반환
+    if (!rawText.includes('NaN') && !rawText.includes('Invalid')) {
+      const m = rawText.match(/^(\d{4}[-./]\d{1,2}[-./]\d{1,2})\s*\(D-(-?\d+)\)$/);
+      if (m) {
+        const validDate = parseStrictDate(m[1]);
+        const dNum = Number(m[2]);
+        if (validDate && !Number.isNaN(validDate.getTime()) && Number.isFinite(dNum)) {
+          return `${formatIsoDate(validDate)} (D-${Math.max(0, dNum)})`;
+        }
+      }
+      if (/^만료\s+\d+건$/.test(rawText) || rawText === '기한 확인 필요') {
+        return rawText;
+      }
+    }
+
+    // 백엔드에서 NaN이 전달된 경우 halfLeaveLog의 매칭 대기 행으로부터 안전하게 복원
+    const pendingRow = (halfLeaveRows || []).slice().reverse().find((r) => {
+      const st = String(pickField(r, ['FIFO 상태', 'FIFO Status'], ''));
+      return st === '매칭 대기' || st === 'PENDING';
+    });
+
+    if (pendingRow) {
+      let expDate = parseStrictDate(pickField(pendingRow, ['2개월 만료일', '2M Deadline'], ''));
+      if (!expDate) {
+        const usedDate = parseStrictDate(pickField(pendingRow, ['사용일', 'Leave Date'], ''));
+        if (usedDate) {
+          expDate = addMonthsSafe(usedDate, pairingMonths || 2);
+        }
+      }
+      if (expDate && !Number.isNaN(expDate.getTime())) {
+        const daysLeft = computeDaysLeftSafe(expDate);
+        if (daysLeft !== null) {
+          return `${formatIsoDate(expDate)} (D-${Math.max(0, daysLeft)})`;
+        }
+        return formatIsoDate(expDate);
+      }
+      return '기한 확인 필요';
+    }
+
+    return rawText && !rawText.includes('NaN') && !rawText.includes('Invalid') ? rawText : '-';
+  }
+
+  function renderHalfLeaveTable(rows, pairingMonths) {
     els.fifoTableBody.textContent = '';
     els.fifoCount.textContent = `${rows.length}건`;
     if (rows.length === 0) {
@@ -785,8 +900,21 @@
 
     rows.slice().reverse().forEach((r) => {
       const tr = document.createElement('tr');
-      appendCell(tr, pickField(r, ['사용일', 'Leave Date']));
-      appendCell(tr, pickField(r, ['2개월 만료일', '2M Deadline']));
+      const rawUsed = String(pickField(r, ['사용일', 'Leave Date'], '-'));
+      const usedDateObj = parseStrictDate(rawUsed);
+      const safeUsedText = usedDateObj ? formatIsoDate(usedDateObj) : (rawUsed.includes('NaN') ? '-' : rawUsed);
+
+      const rawExpiry = String(pickField(r, ['2개월 만료일', '2M Deadline'], '-'));
+      let expiryDateObj = parseStrictDate(rawExpiry);
+      if (!expiryDateObj && usedDateObj) {
+        expiryDateObj = addMonthsSafe(usedDateObj, pairingMonths || 2);
+      }
+      const safeExpiryText = (expiryDateObj && !Number.isNaN(expiryDateObj.getTime()))
+        ? formatIsoDate(expiryDateObj)
+        : (rawExpiry.includes('NaN') || rawExpiry === '-' ? '기한 확인 필요' : rawExpiry);
+
+      appendCell(tr, safeUsedText);
+      appendCell(tr, safeExpiryText);
 
       const statusTd = document.createElement('td');
       const status = String(pickField(r, ['FIFO 상태', 'FIFO Status'], '-'));
@@ -799,8 +927,22 @@
       statusTd.appendChild(badge);
       tr.appendChild(statusTd);
 
-      appendCell(tr, pickField(r, ['매칭일', 'Paired Date']));
-      appendCell(tr, pickField(r, ['잔여 기한', 'D-Day']));
+      const rawPaired = String(pickField(r, ['매칭일', 'Paired Date'], '-'));
+      const pairedDateObj = parseStrictDate(rawPaired);
+      const safePairedText = pairedDateObj ? formatIsoDate(pairedDateObj) : (rawPaired.includes('NaN') ? '-' : rawPaired);
+      appendCell(tr, safePairedText);
+
+      const rawDday = String(pickField(r, ['잔여 기한', 'D-Day'], '-'));
+      let safeDday = rawDday;
+      if (rawDday.includes('NaN') || rawDday.includes('Invalid')) {
+        if ((status === '매칭 대기' || status === 'PENDING') && expiryDateObj && !Number.isNaN(expiryDateObj.getTime())) {
+          const dLeft = computeDaysLeftSafe(expiryDateObj);
+          safeDday = dLeft !== null ? `D-${Math.max(0, dLeft)}` : '기한 확인 필요';
+        } else {
+          safeDday = '기한 확인 필요';
+        }
+      }
+      appendCell(tr, safeDday);
       appendCell(tr, pickField(r, ['급여 반영', 'Payroll Impact']));
 
       els.fifoTableBody.appendChild(tr);
