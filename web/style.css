@@ -878,6 +878,17 @@ body {
   color: var(--status-danger-text);
 }
 
+.status-tag.is-neutral {
+  background-color: var(--filament-neutral-bg);
+  border-color: var(--border-specular);
+  color: var(--text-muted);
+}
+
+.leave-excluded-note {
+  color: var(--status-danger-text);
+  margin-left: var(--space-1);
+}
+
 /* ============================================================================
    View Switcher & Yearly Analysis View (Darkroom Filament)
    ========================================================================== */

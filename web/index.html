@@ -220,6 +220,33 @@
         </table>
       </div>
     </section>
+
+    <!-- 카드 8: 연차·반차 사용 이력 (매년 6월 1일 리셋 기준) -->
+    <section class="card" aria-labelledby="leaveHistoryCardTitle">
+      <div class="card-header">
+        <h2 id="leaveHistoryCardTitle" class="card-title">연차·반차 사용 이력</h2>
+        <span id="leaveHistoryCount" class="card-sub">총 0건 · 0.0일</span>
+      </div>
+      <div class="chart-filter-bar">
+        <div id="leaveFiscalTrack" class="segmented-track chart-year-track" role="tablist" aria-label="회계연도 선택">
+          <button class="seg-btn" type="button" role="tab" aria-selected="false" data-leave-fy="all">전체</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>사용일</th>
+              <th>구분</th>
+              <th>회계연도</th>
+              <th>누적 사용</th>
+              <th>상태</th>
+            </tr>
+          </thead>
+          <tbody id="leaveHistoryTableBody"></tbody>
+        </table>
+      </div>
+    </section>
     </div>
 
     <!-- [연간 분석] 뷰 (2022년 9월 ~ 현재) -->

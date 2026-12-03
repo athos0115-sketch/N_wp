@@ -48,6 +48,9 @@
     archiveTableBody: document.getElementById('archiveTableBody'),
     fifoCount: document.getElementById('fifoCount'),
     fifoTableBody: document.getElementById('fifoTableBody'),
+    leaveHistoryCount: document.getElementById('leaveHistoryCount'),
+    leaveFiscalTrack: document.getElementById('leaveFiscalTrack'),
+    leaveHistoryTableBody: document.getElementById('leaveHistoryTableBody'),
     // View Switcher & Yearly Analysis
     viewTabButtons: Array.from(document.querySelectorAll('.seg-btn[data-view-tab]')),
     viewPeriodMeta: document.getElementById('viewPeriodMeta'),
@@ -87,11 +90,18 @@
     logoutBtn: document.getElementById('logoutBtn'),
   };
 
+  function getDefaultFiscalYear() {
+    const now = new Date();
+    return String(now.getMonth() + 1 >= 6 ? now.getFullYear() : now.getFullYear() - 1);
+  }
+
   let activeView = 'monthly';
   let activeChartMetric = 'net';
   let activeChartYear = 'all';
+  let activeLeaveFiscalYear = getDefaultFiscalYear();
   let activeYearlyMetric = 'ot';
   let cachedArchiveRows = [];
+  let cachedLeaveHistory = [];
   let cachedYearlySummary = null;
   let plottedPoints = [];
   let yearlyPlottedPoints = [];
@@ -246,10 +256,14 @@
     els.bannerEmberDot.setAttribute('data-live', 'false');
 
     els.aiContextText.textContent = '-';
+    cachedArchiveRows = [];
+    cachedLeaveHistory = [];
     renderChartYearTrack();
     renderChart();
     renderArchiveTable([]);
     renderHalfLeaveTable([]);
+    renderLeaveFiscalTrack();
+    renderLeaveHistoryTable();
     renderYearlyView(null);
   }
 
@@ -395,6 +409,9 @@
     renderChart();
     renderArchiveTable(archiveRows);
     renderHalfLeaveTable(halfLeaveRows, pairingMonths);
+    cachedLeaveHistory = normalizeLeaveHistory(payload.leaveHistory, halfLeaveRows, pairingMonths);
+    renderLeaveFiscalTrack();
+    renderLeaveHistoryTable();
     renderYearlyView(cachedYearlySummary);
   }
 
@@ -917,13 +934,14 @@
       appendCell(tr, safeExpiryText);
 
       const statusTd = document.createElement('td');
-      const status = String(pickField(r, ['FIFO 상태', 'FIFO Status'], '-'));
+      const status = String(pickField(r, ['FIFO 상태', 'FIFO Status'], '-')).trim();
+      const isExpiredAbsence = status.includes('결근처리') || status === '기한 만료' || status === 'EXPIRED';
       const badge = document.createElement('span');
       let tagClass = 'is-ok';
-      if (status === '기한 만료' || status === 'EXPIRED') tagClass = 'is-alert';
+      if (isExpiredAbsence) tagClass = 'is-alert';
       else if (status === '매칭 대기' || status === 'PENDING') tagClass = 'is-warn';
       badge.className = `status-tag ${tagClass}`;
-      badge.textContent = status;
+      badge.textContent = isExpiredAbsence && status === '기한 만료' ? '결근처리 되었습니다' : status;
       statusTd.appendChild(badge);
       tr.appendChild(statusTd);
 
@@ -938,6 +956,8 @@
         if ((status === '매칭 대기' || status === 'PENDING') && expiryDateObj && !Number.isNaN(expiryDateObj.getTime())) {
           const dLeft = computeDaysLeftSafe(expiryDateObj);
           safeDday = dLeft !== null ? `D-${Math.max(0, dLeft)}` : '기한 확인 필요';
+        } else if (isExpiredAbsence) {
+          safeDday = '결근 전환';
         } else {
           safeDday = '기한 확인 필요';
         }
@@ -946,6 +966,223 @@
       appendCell(tr, pickField(r, ['급여 반영', 'Payroll Impact']));
 
       els.fifoTableBody.appendChild(tr);
+    });
+  }
+
+  function deriveFiscalInfoFromDate(dateObj) {
+    if (!dateObj || Number.isNaN(dateObj.getTime())) {
+      return { fiscalYear: '', fiscalLabel: '-' };
+    }
+    const y = dateObj.getFullYear();
+    const m = dateObj.getMonth() + 1;
+    const fy = m >= 6 ? y : y - 1;
+    const yyStart = String(fy).slice(-2);
+    const yyEnd = String(fy + 1).slice(-2);
+    return {
+      fiscalYear: String(fy),
+      fiscalLabel: `${fy}년도 (${yyStart}.06~${yyEnd}.05)`,
+    };
+  }
+
+  function normalizeLeaveHistory(apiLeaveHistory, halfLeaveRows, pairingMonths) {
+    const dowNames = ['일', '월', '화', '수', '목', '금', '토'];
+    let items = [];
+
+    if (Array.isArray(apiLeaveHistory)) {
+      items = apiLeaveHistory
+        .map((row) => {
+          const rawDate = String(row.date || row['사용일'] || '').trim();
+          const dateObj = parseStrictDate(rawDate);
+          const dateStr = dateObj ? formatIsoDate(dateObj) : rawDate;
+          if (!dateStr || dateStr === '-') return null;
+
+          const dow = String(row.dow || row['요일'] || (dateObj ? dowNames[dateObj.getDay()] : '-')).trim();
+          const typeLabel = String(row.typeLabel || row['구분'] || '').trim();
+          const isHalf = typeLabel.includes('반차');
+          const status = String(row.status || row['상태 / 비고'] || '사용 완료').trim();
+          const isExpiredAbsence = status.includes('결근처리') || status === 'EXPIRED' || status === '기한 만료';
+          const isFuture = status.includes('사용 예정');
+
+          let fiscalYear = String(row.fiscalYear || '').trim();
+          let fiscalLabel = String(row.fiscalLabel || row['회계연도'] || '').trim();
+          if ((!fiscalYear || !fiscalLabel || fiscalLabel === '-') && dateObj) {
+            const derived = deriveFiscalInfoFromDate(dateObj);
+            if (!fiscalYear) fiscalYear = derived.fiscalYear;
+            if (!fiscalLabel || fiscalLabel === '-') fiscalLabel = derived.fiscalLabel;
+          } else if (!fiscalYear && fiscalLabel) {
+            const m = fiscalLabel.match(/^(\d{4})/);
+            if (m) fiscalYear = m[1];
+          }
+
+          let deductedDays = Number(row.deductedDays);
+          if (!Number.isFinite(deductedDays)) {
+            deductedDays = isExpiredAbsence || isFuture ? 0 : (isHalf ? 0.5 : 1.0);
+          }
+          if (isExpiredAbsence) deductedDays = 0;
+
+          const cumulativeDays = Number(row.cumulativeDays);
+          return {
+            date: dateStr,
+            dow: dow,
+            isHalf: isHalf,
+            typeBadgeText: isHalf ? '반차 0.5일' : '연차 1.0일',
+            deductedDays: deductedDays,
+            fiscalYear: fiscalYear,
+            fiscalLabel: fiscalLabel || '-',
+            cumulativeDays: Number.isFinite(cumulativeDays) ? cumulativeDays : null,
+            status: isExpiredAbsence ? '결근처리 되었습니다' : status,
+            isExpiredAbsence: isExpiredAbsence,
+            isFuture: isFuture,
+          };
+        })
+        .filter(Boolean);
+    } else if (Array.isArray(halfLeaveRows) && halfLeaveRows.length > 0) {
+      // 구버전 백엔드 폴백: halfLeaveLog 기반 반차 이력 구성
+      items = halfLeaveRows
+        .map((r) => {
+          const rawUsed = String(pickField(r, ['사용일', 'Leave Date'], '')).trim();
+          const dateObj = parseStrictDate(rawUsed);
+          const dateStr = dateObj ? formatIsoDate(dateObj) : rawUsed;
+          if (!dateStr || dateStr === '-') return null;
+
+          const statusRaw = String(pickField(r, ['FIFO 상태', 'FIFO Status'], '사용 완료')).trim();
+          const isExpiredAbsence = statusRaw.includes('결근처리') || statusRaw === '기한 만료' || statusRaw === 'EXPIRED';
+          const paired = String(pickField(r, ['매칭일', 'Paired Date'], '-')).trim();
+          const rawExpiry = String(pickField(r, ['2개월 만료일', '2M Deadline'], '-')).trim();
+          let expObj = parseStrictDate(rawExpiry);
+          if (!expObj && dateObj) expObj = addMonthsSafe(dateObj, pairingMonths || 2);
+          const expStr = expObj ? formatIsoDate(expObj) : rawExpiry;
+
+          let statusText = statusRaw;
+          if (isExpiredAbsence) statusText = '결근처리 되었습니다';
+          else if (statusRaw === '매칭 완료' && paired && paired !== '-') statusText = `매칭 완료 (${paired})`;
+          else if (statusRaw === '매칭 대기' && expStr && expStr !== '-') statusText = `매칭 대기 (기한 ${expStr})`;
+
+          const fyInfo = deriveFiscalInfoFromDate(dateObj);
+          return {
+            date: dateStr,
+            dow: dateObj ? dowNames[dateObj.getDay()] : '-',
+            isHalf: true,
+            typeBadgeText: '반차 0.5일',
+            deductedDays: isExpiredAbsence ? 0 : 0.5,
+            fiscalYear: fyInfo.fiscalYear,
+            fiscalLabel: fyInfo.fiscalLabel,
+            cumulativeDays: null,
+            status: statusText,
+            isExpiredAbsence: isExpiredAbsence,
+            isFuture: false,
+          };
+        })
+        .filter(Boolean);
+    }
+
+    // 회계연도별 시간순 누적 사용일수 보정 후 최신순 반환
+    items.sort((a, b) => a.date.localeCompare(b.date));
+    const runningByFy = {};
+    items.forEach((it) => {
+      const fyKey = it.fiscalYear || 'unknown';
+      const nextSum = Math.round(((runningByFy[fyKey] || 0) + it.deductedDays) * 100) / 100;
+      runningByFy[fyKey] = nextSum;
+      if (it.cumulativeDays === null) {
+        it.cumulativeDays = nextSum;
+      }
+    });
+
+    return items.slice().sort((a, b) => b.date.localeCompare(a.date));
+  }
+
+  function renderLeaveFiscalTrack() {
+    if (!els.leaveFiscalTrack) return;
+    const fySet = Array.from(new Set(
+      cachedLeaveHistory
+        .map((it) => it.fiscalYear)
+        .filter((fy) => /^\d{4}$/.test(fy))
+    )).sort((a, b) => b.localeCompare(a));
+
+    const defaultFy = getDefaultFiscalYear();
+    const validChoices = ['all'].concat(fySet);
+    if (validChoices.indexOf(activeLeaveFiscalYear) === -1) {
+      activeLeaveFiscalYear = fySet.indexOf(defaultFy) !== -1
+        ? defaultFy
+        : (fySet.length > 0 ? fySet[0] : 'all');
+    }
+
+    els.leaveFiscalTrack.textContent = '';
+    const options = [{ value: 'all', label: '전체' }].concat(
+      fySet.map((fy) => ({ value: fy, label: `${fy}년도` }))
+    );
+
+    options.forEach((opt) => {
+      const btn = document.createElement('button');
+      const isActive = opt.value === activeLeaveFiscalYear;
+      btn.type = 'button';
+      btn.className = `seg-btn${isActive ? ' is-active' : ''}`;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      btn.setAttribute('data-leave-fy', opt.value);
+      btn.textContent = opt.label;
+      btn.addEventListener('click', () => {
+        if (activeLeaveFiscalYear === opt.value) return;
+        activeLeaveFiscalYear = opt.value;
+        renderLeaveFiscalTrack();
+        renderLeaveHistoryTable();
+      });
+      els.leaveFiscalTrack.appendChild(btn);
+    });
+  }
+
+  function renderLeaveHistoryTable() {
+    if (!els.leaveHistoryTableBody || !els.leaveHistoryCount) return;
+    els.leaveHistoryTableBody.textContent = '';
+
+    const filtered = (!activeLeaveFiscalYear || activeLeaveFiscalYear === 'all')
+      ? cachedLeaveHistory
+      : cachedLeaveHistory.filter((it) => it.fiscalYear === activeLeaveFiscalYear);
+
+    const countedRows = filtered.filter((it) => !it.isExpiredAbsence && !it.isFuture);
+    const totalDays = Math.round(countedRows.reduce((sum, it) => sum + it.deductedDays, 0) * 10) / 10;
+    const excludedCount = filtered.filter((it) => it.isExpiredAbsence).length;
+
+    els.leaveHistoryCount.textContent = `총 ${countedRows.length}건 · ${totalDays.toFixed(1)}일`;
+    if (excludedCount > 0) {
+      const note = document.createElement('span');
+      note.className = 'leave-excluded-note';
+      note.textContent = `(결근전환 ${excludedCount}건 제외)`;
+      els.leaveHistoryCount.appendChild(note);
+    }
+
+    if (filtered.length === 0) {
+      els.leaveHistoryTableBody.appendChild(createEmptyRow(5, '선택한 회계연도의 연차·반차 사용 이력이 없습니다'));
+      return;
+    }
+
+    filtered.forEach((it) => {
+      const tr = document.createElement('tr');
+      const dowSuffix = it.dow && it.dow !== '-' ? ` (${it.dow})` : '';
+      appendCell(tr, `${it.date}${dowSuffix}`);
+
+      const typeTd = document.createElement('td');
+      const typeBadge = document.createElement('span');
+      typeBadge.className = `status-tag ${it.isHalf ? 'is-warn' : 'is-ok'}`;
+      typeBadge.textContent = it.typeBadgeText;
+      typeTd.appendChild(typeBadge);
+      tr.appendChild(typeTd);
+
+      appendCell(tr, it.fiscalLabel);
+      appendCell(tr, it.isExpiredAbsence ? '0.0일 (제외)' : `${Number(it.cumulativeDays || 0).toFixed(1)}일`);
+
+      const statusTd = document.createElement('td');
+      const statusBadge = document.createElement('span');
+      let statusClass = 'is-ok';
+      if (it.isExpiredAbsence) statusClass = 'is-alert';
+      else if (it.isFuture) statusClass = 'is-neutral';
+      else if (it.status.includes('매칭 대기')) statusClass = 'is-warn';
+      statusBadge.className = `status-tag ${statusClass}`;
+      statusBadge.textContent = it.status;
+      statusTd.appendChild(statusBadge);
+      tr.appendChild(statusTd);
+
+      els.leaveHistoryTableBody.appendChild(tr);
     });
   }
 
